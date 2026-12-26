@@ -1,0 +1,66 @@
+// What can go wrong between a client and an authorization server.
+استورد ويب.عميل;
+استورد المكتبة.نصوص.أعداد;
+استورد المكتبة.شرائح.وصل;
+
+// An error the server reports: a code of RFC 6749 4.1.2.1 or 5.2, or of an extension.
+@@اشتق(استنساخ)
+عام بنية خطأ_خادم { رمز: نص، وصف: نص، عنوان: نص }
+
+نفذ خطأ_خادم {
+    عام عرف الرمز مرادف code(هذا: &الذات): &نص { أرجع &هذا.رمز; }
+    // Both are empty when the server says nothing.
+    عام عرف الوصف مرادف description(هذا: &الذات): &نص { أرجع &هذا.وصف; }
+    عام عرف العنوان مرادف address(هذا: &الذات): &نص { أرجع &هذا.عنوان; }
+}
+
+عام تعداد خطأ_تفويض {
+    // The client was given no address for what is asked of it.
+    عنوان_مفقود بنوع نص،
+    // Not an address of `https`, or of this computer.
+    عنوان_غير_آمن بنوع نص،
+    فشل_الطلب بنوع خطأ_عميل_ويب،
+    مرفوض بنوع خطأ_خادم،
+    حالة_غير_متوقعة بنوع طبيعي،
+    // Not JSON, or a member that is missing or of the wrong type.
+    جواب_غير_صالح بنوع نص،
+    // The answer in the redirect does not belong to the request: a forged one (RFC 6749 10.12).
+    حالة_مختلفة،
+    // The answer comes from another authorization server (RFC 9207 2.4).
+    مصدر_مختلف،
+    // The user did not allow the device in time.
+    انتهى_رمز_الجهاز،
+    لا_بايتات_عشوائية،
+    لا_ساعة
+}
+
+نفذ خطأ_تفويض {
+    عام عرف الرسالة مرادف message(هذا: &الذات): نص {
+        أرجع طابق *هذا مع
+        | خطأ_تفويض.عنوان_مفقود(الاسم) -> صل_نصين(&"the client has no address for: "، &الاسم)
+        | خطأ_تفويض.عنوان_غير_آمن(العنوان) -> صل_نصين(&"the address is not secure: "، &العنوان)
+        | خطأ_تفويض.فشل_الطلب(_) -> "the request to the authorization server failed"
+        | خطأ_تفويض.مرفوض(الخطأ) -> صل_نصين(&"the authorization server refused: "، &الخطأ.رمز)
+        | خطأ_تفويض.حالة_غير_متوقعة(الحالة) -> صل_نصين(&"the authorization server answered with status "، &طبيعي_إلى_نص(الحالة))
+        | خطأ_تفويض.جواب_غير_صالح(الاسم) -> صل_نصين(&"the response of the authorization server is invalid: "، &الاسم)
+        | خطأ_تفويض.حالة_مختلفة -> "the redirect does not belong to the request"
+        | خطأ_تفويض.مصدر_مختلف -> "the redirect comes from another authorization server"
+        | خطأ_تفويض.انتهى_رمز_الجهاز -> "the device code has expired"
+        | خطأ_تفويض.لا_بايتات_عشوائية -> "no random bytes are available"
+        | خطأ_تفويض.لا_ساعة -> "the time is not available";
+    }
+}
+
+عام مرادف server_error = خطأ_خادم;
+عام مرادف oauth_error = خطأ_تفويض;
+عام مرادف oauth_error.missing_address = خطأ_تفويض.عنوان_مفقود;
+عام مرادف oauth_error.insecure_address = خطأ_تفويض.عنوان_غير_آمن;
+عام مرادف oauth_error.request_failed = خطأ_تفويض.فشل_الطلب;
+عام مرادف oauth_error.refused = خطأ_تفويض.مرفوض;
+عام مرادف oauth_error.unexpected_status = خطأ_تفويض.حالة_غير_متوقعة;
+عام مرادف oauth_error.invalid_response = خطأ_تفويض.جواب_غير_صالح;
+عام مرادف oauth_error.wrong_state = خطأ_تفويض.حالة_مختلفة;
+عام مرادف oauth_error.wrong_issuer = خطأ_تفويض.مصدر_مختلف;
+عام مرادف oauth_error.device_code_expired = خطأ_تفويض.انتهى_رمز_الجهاز;
+عام مرادف oauth_error.no_random_bytes = خطأ_تفويض.لا_بايتات_عشوائية;
+عام مرادف oauth_error.no_clock = خطأ_تفويض.لا_ساعة;

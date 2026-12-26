@@ -1,0 +1,19 @@
+[package]
+name = "oauth2"
+version = "0.1.2"
+description = "An OAuth 2.0 client: authorization codes with proof keys, devices, client credentials, refresh, revocation and introspection."
+license = "MIT"
+repository = "https://github.com/supax0/oauth2"
+
+[package.names]
+ar = "تفويض_مفتوح"
+
+[dependencies]
+crypto = "0.1.2"
+data_encoding = "0.1.2"
+http = "0.1.2"
+json = "0.1.2"
+uri = "0.1.2"
+
+[lib]
+path = "src/oauth2.sn"

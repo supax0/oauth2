@@ -1,0 +1,16 @@
+// The root file of the oauth2 package: the Arabic spellings of its modules, and what users import.
+module authorization { ar: تفويض };
+module client { ar: عميل };
+module device { ar: جهاز };
+module endpoint { ar: نقطة_نهاية };
+module error { ar: أخطاء };
+module introspection { ar: استفسار };
+module pkce { ar: إثبات_المفتاح };
+module token { ar: رمز };
+
+عام استورد تفويض_مفتوح.تفويض;
+عام استورد تفويض_مفتوح.عميل;
+عام استورد تفويض_مفتوح.جهاز;
+عام استورد تفويض_مفتوح.استفسار;
+عام استورد تفويض_مفتوح.أخطاء;
+عام استورد تفويض_مفتوح.رمز;

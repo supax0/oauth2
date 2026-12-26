@@ -1,0 +1,315 @@
+// Requests to an authorization server on this computer.
+import json.stringify;
+import oauth2;
+import std.panicking;
+import std.net.socket_addr;
+import std.net.parser;
+import std.net.socket_names;
+import std.net.tcp;
+import std.string.from_bytes;
+import std.num;
+import std.string.number;
+import std.str;
+import std.str.transform;
+import std.slice.join;
+from std.thread.functions import spawn_value;
+from std.thread.join_handle import join_value, value_join_handle;
+
+// The size of the body that a request announces.
+def announced_size(request: &string): int {
+    let name: string = "content-length:";
+    match find(&to_ascii_lowercase(request), &name) with
+    | none -> { return 0; }
+    | some(place) -> {
+        let start: int = (place as int) + length(name);
+        let width: int = match find(&(*request)[start..length(*request)], &"\r\n") with | some(size) -> size as int | none -> 0;
+        return match parse_int(&trim(&(*request)[start..start + width])) with | ok(size) -> size | err(_) -> 0;
+    };
+}
+
+def read_request(stream: &tcp_stream): string {
+    let held: mutable vector u8 = [];
+    let buffer: mutable vector u8 = [];
+    for _ in 0..4096 { append(buffer, 0); }
+    while (true) {
+        match tcp_read(stream, &mutable buffer, 0, 4096) with
+        | err(_) -> { return ""; }
+        | ok(count) -> {
+            if (count == 0) { return ""; };
+            extend_from(held, &buffer, 0, count as uint);
+        };
+        let text: string = from_bytes(&held);
+        match find(&text, &"\r\n\r\n") with
+        | some(place) -> { if (length(text) >= (place as int) + 4 + announced_size(&text)) { return text; }; }
+        | none -> { };
+    }
+    return "";
+}
+
+// Answers one request with each of the responses, and gives back the requests.
+//
+def serve(listener: tcp_listener, responses: vector string): vector string {
+    let requests: mutable vector string = [];
+    for response in responses {
+        match tcp_accept(&listener) with
+        | err(_) -> { return requests; }
+        | ok(stream) -> {
+            append(requests, read_request(&stream));
+            let bytes: vector u8 = bytes_from_text(response);
+            let sent: mutable int = 0;
+            while (sent < length(bytes)) {
+                match tcp_write(&stream, &bytes, sent, length(bytes) - sent) with | ok(count) -> { sent := sent + count; } | err(_) -> { return requests; };
+            }
+            match tcp_stream_close(stream) with | ok(_) -> { } | err(_) -> { };
+        };
+    }
+    return requests;
+}
+
+struct local_server { address: string, running: value_join_handle<vector string> }
+
+def start_server(responses: vector string): local_server {
+    match parse_socket_addr(&"127.0.0.1:0") with
+    | err(_) -> { panic("no address"); }
+    | ok(any_port) -> {
+        match tcp_bind(&any_port, 4) with
+        | err(_) -> { panic("no listener"); }
+        | ok(listener) -> {
+            match tcp_listener_local_addr(&listener) with
+            | err(_) -> { panic("no address"); }
+            | ok(address) -> {
+                match spawn_value(fn(): vector string -> serve(listener, responses)) with
+                | err(_) -> { panic("no thread"); }
+                | ok(running) -> {
+                    let made: local_server = { address: concat(&"http://127.0.0.1:", &int_to_text(socket_addr_port(&address) as int)), running: running };
+                    return made;
+                };
+            };
+        };
+    };
+}
+
+def requests_of(server: &mutable local_server): vector string {
+    match join_value(&mutable server.running) with
+    | some(requests) -> { return requests; }
+    | none -> { panic("the server stopped"); };
+}
+
+def answer(status: &str, media_type: &str, body: &str): string {
+    return join(&[
+        concat(&"HTTP/1.1 ", status), concat(&"Content-Type: ", media_type), concat(&"Content-Length: ", &int_to_text(length(*body))), "Connection: close", "", copy_text(body)
+    ], &"\r\n");
+}
+
+def json_answer(body: &str): string { return answer(&"200 OK", &"application/json; charset=utf-8", body); }
+
+def client_of(server: &local_server): oauth_client {
+    let client: mutable oauth_client = new_oauth_client(&"a b", &"https://server.example/authorize", &concat(&server.address, &"/token"));
+    client.set_redirect_address(&"https://app.example/back");
+    client.set_device_address(&concat(&server.address, &"/device"));
+    client.set_revocation_address(&concat(&server.address, &"/revoke"));
+    client.set_introspection_address(&concat(&server.address, &"/introspect"));
+    return client;
+}
+
+def body_of(request: &string): string {
+    return match find(request, &"\r\n\r\n") with | some(place) -> copy_text(&(*request)[(place as int) + 4..length(*request)]) | none -> "";
+}
+
+// What a token request ends with when the server gives this response.
+def token_error(response: string): string {
+    let server: mutable local_server = start_server([response]);
+    let message: string = match client_of(&server).client_token([]) with | ok(_) -> "" | err(error) -> error.message();
+    assert(length(requests_of(&mutable server)) == 1);
+    return message;
+}
+
+@@test
+def a_code_becomes_a_token(): unit {
+    let server: mutable local_server = start_server([json_answer(&"{\"access_token\":\"T-1\",\"token_type\":\"bearer\",\"expires_in\":3600,\"refresh_token\":\"R-1\",\"scope\":\"read write\",\"extra\":7}")]);
+    match client_of(&server).exchange_code(&"c&1", &kept_authorization_request(&"s", &"proof")) with
+    | err(_) -> { assert(false); }
+    | ok(token) -> {
+        assert(*token.access_token() == "T-1");
+        assert(*token.token_type() == "bearer");
+        assert(token.expires_in() == some(3600));
+        assert(token.refresh_token() == some("R-1"));
+        assert(token.scopes() == some(["read", "write"]));
+        assert(token.bearer_header() == some("Bearer T-1"));
+        match stringify_json(token.document()) with | ok(text) -> { assert(contains(&text, &"\"extra\":7")); } | err(_) -> { assert(false); };
+    };
+    let requests: vector string = requests_of(&mutable server);
+    let lower: string = to_ascii_lowercase(&requests[0]);
+    assert(starts_with(&requests[0], &"POST /token HTTP/1.1\r\n"));
+    assert(contains(&lower, &"content-type: application/x-www-form-urlencoded\r\n"));
+    assert(contains(&lower, &"accept: application/json\r\n"));
+    // A public client names itself in the body.
+    assert(!contains(&lower, &"authorization:"));
+    assert(body_of(&requests[0]) == "grant_type=authorization_code&code=c%261&code_verifier=proof&redirect_uri=https%3A%2F%2Fapp.example%2Fback&client_id=a%20b");
+}
+
+@@test
+def a_secret_goes_into_the_header(): unit {
+    let server: mutable local_server = start_server([json_answer(&"{\"access_token\":\"T\",\"token_type\":\"mac\"}")]);
+    let client: mutable oauth_client = client_of(&server);
+    client.set_secret(&"p:w");
+    match client.client_token(["read"]) with
+    | err(_) -> { assert(false); }
+    | ok(token) -> {
+        match token.expires_in() with | none -> { } | some(_) -> { assert(false); };
+        match token.scopes() with | none -> { } | some(_) -> { assert(false); };
+        match token.bearer_header() with | none -> { } | some(_) -> { assert(false); };
+    };
+    let requests: vector string = requests_of(&mutable server);
+    // "a%20b:p%3Aw" in base64.
+    assert(contains(&requests[0], &"Basic YSUyMGI6cCUzQXc=\r\n"));
+    assert(body_of(&requests[0]) == "grant_type=client_credentials&scope=read");
+}
+
+@@test
+def a_secret_goes_into_the_body(): unit {
+    let server: mutable local_server = start_server([json_answer(&"{\"access_token\":\"T\",\"token_type\":\"Bearer\"}")]);
+    let client: mutable oauth_client = client_of(&server);
+    client.set_secret(&"p&w");
+    client.set_secret_in_body(true);
+    match client.refresh(&"R-1") with | ok(_) -> { } | err(_) -> { assert(false); };
+    let requests: vector string = requests_of(&mutable server);
+    assert(!contains(&to_ascii_lowercase(&requests[0]), &"authorization:"));
+    assert(body_of(&requests[0]) == "grant_type=refresh_token&refresh_token=R-1&client_id=a%20b&client_secret=p%26w");
+}
+
+@@test
+def errors_of_the_server_are_reported(): unit {
+    let server: mutable local_server = start_server([answer(&"400 Bad Request", &"application/json", &"{\"error\":\"invalid_grant\",\"error_description\":\"expired\",\"error_uri\":\"https://server.example/e\"}")]);
+    match client_of(&server).refresh(&"R") with
+    | err(oauth_error.refused(error)) -> {
+        assert(*error.code() == "invalid_grant");
+        assert(*error.description() == "expired");
+        assert(*error.address() == "https://server.example/e");
+    }
+    | _ -> { assert(false); };
+    assert(length(requests_of(&mutable server)) == 1);
+    assert(token_error(answer(&"500 Internal Server Error", &"text/html", &"<p>")) == "the authorization server answered with status 500");
+    // A redirect is not followed.
+    assert(token_error("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") == "the authorization server answered with status 302");
+}
+
+@@test
+def invalid_responses_are_refused(): unit {
+    let invalid: string = "the response of the authorization server is invalid: ";
+    assert(token_error(answer(&"200 OK", &"text/plain", &"{\"access_token\":\"T\",\"token_type\":\"bearer\"}")) == concat(&invalid, &"Content-Type"));
+    assert(token_error(json_answer(&"access_token=T")) == concat(&invalid, &"JSON"));
+    assert(token_error(json_answer(&"[1]")) == concat(&invalid, &"JSON"));
+    assert(token_error(json_answer(&"{\"token_type\":\"bearer\"}")) == concat(&invalid, &"access_token"));
+    assert(token_error(json_answer(&"{\"access_token\":\"T\"}")) == concat(&invalid, &"token_type"));
+    assert(token_error(json_answer(&"{\"access_token\":\"T\",\"token_type\":\"bearer\",\"expires_in\":\"1\"}")) == concat(&invalid, &"expires_in"));
+    // A token that would add a header to the requests it is used in.
+    //
+    assert(token_error(json_answer(&"{\"access_token\":\"T\\r\\nX: 1\",\"token_type\":\"bearer\"}")) == concat(&invalid, &"access_token"));
+}
+
+@@test
+def nothing_is_sent_over_an_open_connection(): unit {
+    let client: oauth_client = new_oauth_client(&"app", &"https://server.example/authorize", &"http://server.example/token");
+    match client.refresh(&"R") with
+    | err(oauth_error.insecure_address(address)) -> { assert(address == "http://server.example/token"); }
+    | _ -> { assert(false); };
+    match client.revoke(&"T", token_kind.access()) with
+    | err(oauth_error.missing_address(name)) -> { assert(name == "revocation"); }
+    | _ -> { assert(false); };
+}
+
+@@test
+def a_device_waits_for_its_token(): unit {
+    let server: mutable local_server = start_server([
+        json_answer(&"{\"device_code\":\"D\",\"user_code\":\"AB-CD\",\"verification_uri\":\"https://server.example/d\",\"verification_uri_complete\":\"https://server.example/d?c=AB-CD\",\"expires_in\":60,\"interval\":1}"),
+        answer(&"400 Bad Request", &"application/json", &"{\"error\":\"authorization_pending\"}"),
+        json_answer(&"{\"access_token\":\"T\",\"token_type\":\"bearer\"}")
+    ]);
+    let client: oauth_client = client_of(&server);
+    match client.authorize_device(["read"]) with
+    | err(_) -> { assert(false); }
+    | ok(device) -> {
+        assert(*device.user_code() == "AB-CD");
+        assert(*device.address() == "https://server.example/d");
+        assert(device.complete_address() == some("https://server.example/d?c=AB-CD"));
+        assert(device.expires_in() == 60);
+        assert(device.interval() == 1);
+        match client.wait_for_device_token(&device) with
+        | ok(token) -> { assert(*token.access_token() == "T"); }
+        | err(_) -> { assert(false); };
+    };
+    let requests: vector string = requests_of(&mutable server);
+    assert(body_of(&requests[0]) == "scope=read&client_id=a%20b");
+    assert(body_of(&requests[1]) == "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=D&client_id=a%20b");
+    assert(body_of(&requests[2]) == body_of(&requests[1]));
+}
+
+@@test
+def a_device_is_told_what_to_do(): unit {
+    let server: mutable local_server = start_server([
+        json_answer(&"{\"device_code\":\"D\",\"user_code\":\"U\",\"verification_url\":\"https://server.example/d\",\"expires_in\":0,\"interval\":null}"),
+        answer(&"400 Bad Request", &"application/json", &"{\"error\":\"slow_down\"}"),
+        answer(&"400 Bad Request", &"application/json", &"{\"error\":\"expired_token\"}"),
+        answer(&"400 Bad Request", &"application/json", &"{\"error\":\"access_denied\"}"),
+        answer(&"400 Bad Request", &"application/json", &"{\"error\":\"authorization_pending\"}")
+    ]);
+    let client: oauth_client = client_of(&server);
+    match client.authorize_device([]) with
+    | err(_) -> { assert(false); }
+    | ok(device) -> {
+        assert(*device.address() == "https://server.example/d");
+        assert(device.interval() == 5);
+        match client.ask_for_device_token(&device) with | ok(device_answer.slow_down) -> { } | _ -> { assert(false); };
+        match client.ask_for_device_token(&device) with | err(oauth_error.device_code_expired) -> { } | _ -> { assert(false); };
+        match client.ask_for_device_token(&device) with | err(oauth_error.refused(error)) -> { assert(*error.code() == "access_denied"); } | _ -> { assert(false); };
+        // Its time is over before the next question.
+        match client.wait_for_device_token(&device) with | err(oauth_error.device_code_expired) -> { } | _ -> { assert(false); };
+    };
+    assert(length(requests_of(&mutable server)) == 5);
+}
+
+@@test
+def tokens_are_taken_back(): unit {
+    let server: mutable local_server = start_server([
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        answer(&"503 Service Unavailable", &"text/plain", &"later")
+    ]);
+    let client: oauth_client = client_of(&server);
+    match client.revoke(&"R", token_kind.refresh()) with | ok(_) -> { } | err(_) -> { assert(false); };
+    match client.revoke(&"T", token_kind.access()) with | err(oauth_error.unexpected_status(status)) -> { assert(status == 503); } | _ -> { assert(false); };
+    let requests: vector string = requests_of(&mutable server);
+    assert(starts_with(&requests[0], &"POST /revoke "));
+    assert(body_of(&requests[0]) == "token=R&token_type_hint=refresh_token&client_id=a%20b");
+    assert(body_of(&requests[1]) == "token=T&token_type_hint=access_token&client_id=a%20b");
+}
+
+@@test
+def a_server_describes_a_token(): unit {
+    let server: mutable local_server = start_server([
+        json_answer(&"{\"active\":true,\"scope\":\"read\",\"client_id\":\"c\",\"username\":\"u\",\"sub\":\"s\",\"iss\":\"i\",\"jti\":\"j\",\"aud\":[\"a\",\"b\"],\"exp\":30,\"iat\":10,\"nbf\":20}"),
+        json_answer(&"{\"active\":false}"), json_answer(&"{\"active\":true,\"aud\":\"a\"}"), json_answer(&"{\"active\":\"yes\"}")
+    ]);
+    let client: oauth_client = client_of(&server);
+    match client.introspect(&"T") with
+    | err(_) -> { assert(false); }
+    | ok(found) -> {
+        assert(found.active());
+        assert(*found.scopes() == ["read"]);
+        assert(*found.client_id() == "c");
+        assert(*found.user_name() == "u");
+        assert(*found.subject() == "s");
+        assert(*found.issuer() == "i");
+        assert(*found.id() == "j");
+        assert(*found.audience() == ["a", "b"]);
+        assert(found.expires_at() == some(30));
+        assert(found.issued_at() == some(10));
+        assert(found.not_before() == some(20));
+    };
+    match client.introspect(&"T") with
+    | err(_) -> { assert(false); }
+    | ok(found) -> { let absent: option int = none; assert(!found.active()); assert(found.expires_at() == absent); };
+    match client.introspect(&"T") with | ok(found) -> { assert(*found.audience() == ["a"]); } | err(_) -> { assert(false); };
+    match client.introspect(&"T") with | ok(_) -> { assert(false); } | err(error) -> { assert(error.message() == "the response of the authorization server is invalid: active"); };
+    assert(body_of(&requests_of(&mutable server)[0]) == "token=T&client_id=a%20b");
+}

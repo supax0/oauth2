@@ -1,0 +1,127 @@
+// The address the user is sent to and the redirect back.
+import http.query;
+import oauth2;
+import oauth2.pkce;
+import std.panicking;
+import std.str;
+import std.slice.join;
+
+def usual_client(): oauth_client {
+    let client: mutable oauth_client = new_oauth_client(&"my app", &"https://server.example/authorize?tenant=1", &"https://server.example/token");
+    client.set_redirect_address(&"https://app.example/back");
+    return client;
+}
+
+def request_from(client: &oauth_client): authorization_request {
+    match client.authorize(["read", "write"]) with
+    | ok(request) -> { return request; }
+    | err(_) -> { assert(false); return kept_authorization_request(&"", &""); };
+}
+
+def value_in(address: &str, name: &str): string {
+    match http_target_query(address) with
+    | none -> { return ""; }
+    | some(query) -> {
+        match parse_http_query(&query) with
+        | ok(pairs) -> { return match http_query_first(&pairs, name) with | some(value) -> value | none -> ""; }
+        | err(_) -> { return ""; };
+    };
+}
+
+def redirect_error(client: &oauth_client, query: &str, request: &authorization_request): string {
+    return match client.read_redirect(&concat(&"https://app.example/back?", query), request) with | ok(_) -> "" | err(error) -> error.message();
+}
+
+// RFC 7636, appendix B.
+@@test
+def the_challenge_is_the_one_of_the_standard(): unit {
+    assert(pkce_challenge(&"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+}
+
+@@test
+def the_address_carries_the_request(): unit {
+    let request: authorization_request = request_from(&usual_client());
+    let address: &string = request.address();
+    assert(starts_with(address, &"https://server.example/authorize?tenant=1&response_type=code&client_id=my%20app&state="));
+    assert(value_in(address, &"tenant") == "1");
+    assert(value_in(address, &"client_id") == "my app");
+    assert(value_in(address, &"state") == *request.state());
+    assert(value_in(address, &"code_challenge") == pkce_challenge(request.verifier()));
+    assert(value_in(address, &"code_challenge_method") == "S256");
+    assert(value_in(address, &"redirect_uri") == "https://app.example/back");
+    assert(value_in(address, &"scope") == "read write");
+    // The secret half of the proof stays with the client.
+    assert(!contains(address, request.verifier()));
+}
+
+@@test
+def every_request_is_new(): unit {
+    let first: authorization_request = request_from(&usual_client());
+    let second: authorization_request = request_from(&usual_client());
+    assert(length(*first.state()) == 22);
+    assert(length(*first.verifier()) == 43);
+    assert(*first.state() != *second.state());
+    assert(*first.verifier() != *second.verifier());
+}
+
+@@test
+def a_redirect_gives_its_code(): unit {
+    let request: authorization_request = kept_authorization_request(&"abc", &"proof");
+    match usual_client().read_redirect(&"https://app.example/back?code=a%2Bb&state=abc", &request) with
+    | ok(code) -> { assert(code == "a+b"); }
+    | err(_) -> { assert(false); };
+    match usual_client().read_redirect(&"state=abc&code=x", &request) with
+    | ok(code) -> { assert(code == "x"); }
+    | err(_) -> { assert(false); };
+}
+
+@@test
+def forged_redirects_are_refused(): unit {
+    let request: authorization_request = kept_authorization_request(&"abc", &"proof");
+    let foreign: string = "the redirect does not belong to the request";
+    assert(redirect_error(&usual_client(), &"code=x&state=abd", &request) == foreign);
+    assert(redirect_error(&usual_client(), &"code=x", &request) == foreign);
+    assert(redirect_error(&usual_client(), &"error=access_denied&state=abd", &request) == foreign);
+    // Without a state of its own a client accepts nothing.
+    assert(redirect_error(&usual_client(), &"code=x&state=", &kept_authorization_request(&"", &"proof")) == foreign);
+    assert(redirect_error(&usual_client(), &"code=x&code=y&state=abc", &request) == "the response of the authorization server is invalid: code");
+    assert(redirect_error(&usual_client(), &"state=abc", &request) == "the response of the authorization server is invalid: code");
+}
+
+@@test
+def the_issuer_is_compared(): unit {
+    let client: mutable oauth_client = usual_client();
+    client.set_issuer(&"https://server.example");
+    let request: authorization_request = kept_authorization_request(&"abc", &"proof");
+    let other: string = "the redirect comes from another authorization server";
+    assert(redirect_error(&client, &"code=x&state=abc&iss=https%3A%2F%2Fserver.example", &request) == "");
+    assert(redirect_error(&client, &"code=x&state=abc&iss=https%3A%2F%2Fevil.example", &request) == other);
+    assert(redirect_error(&client, &"code=x&state=abc", &request) == other);
+}
+
+@@test
+def a_refusal_is_reported(): unit {
+    let request: authorization_request = kept_authorization_request(&"abc", &"proof");
+    match usual_client().read_redirect(&"/back?error=access_denied&error_description=not+today&state=abc", &request) with
+    | err(oauth_error.refused(error)) -> {
+        assert(*error.code() == "access_denied");
+        assert(*error.description() == "not today");
+        assert(*error.address() == "");
+    }
+    | _ -> { assert(false); };
+}
+
+@@test
+def addresses_have_to_be_secure(): unit {
+    for address in ["http://server.example/authorize", "ftp://127.0.0.1/a", "https:///a", "https://server.example@evil.example/a", "http://127.0.0.1.evil.example/a", "http://localhost:80x/a", "authorize"] {
+        match new_oauth_client(&"app", &address, &"").authorize([]) with
+        | err(oauth_error.insecure_address(found)) -> { assert(found == address); }
+        | _ -> { assert(false); };
+    }
+    for address in ["https://server.example", "HTTPS://server.example:8443/a", "http://127.0.0.1:8080/a", "http://localhost/a", "http://[::1]:8080/a"] {
+        match new_oauth_client(&"app", &address, &"").authorize([]) with | ok(_) -> { } | err(_) -> { assert(false); };
+    }
+    match new_oauth_client(&"app", &"", &"").authorize([]) with
+    | err(error) -> { assert(error.message() == "the client has no address for: authorization"); }
+    | ok(_) -> { assert(false); };
+}
